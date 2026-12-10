@@ -1,3 +1,4 @@
 *
 !keys/zstd-release.gpg
+!runtime-deps.alpine
 !runtime-deps.ubuntu
