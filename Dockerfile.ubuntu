@@ -1,0 +1,117 @@
+# syntax=docker/dockerfile:1.27.0@sha256:bde3983e9c939224420ddaf6b784cc30e09b035a4dea01f581230c50809f372e
+# check=error=true
+
+ARG BASE_IMAGE=ubuntu:26.04
+
+FROM ${BASE_IMAGE} AS source
+ARG DEBIAN_FRONTEND=noninteractive
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends gpgv \
+ && rm -rf /var/lib/apt/lists/*
+ARG VERSION
+ARG SOURCE_SHA256
+ADD --checksum=sha256:${SOURCE_SHA256} https://github.com/meta/zstd/releases/download/v${VERSION}/zstd-${VERSION}.tar.gz /src/
+ADD https://github.com/meta/zstd/releases/download/v${VERSION}/zstd-${VERSION}.tar.gz.sig /src/
+# Zstandard Release Signing Key <signing@zstd.net>, fingerprint 4EF4 AC63 455F C9F4 545D 9B7D EF8F E995 28B5 2FFD.
+# A release signed by anyone else fails the gpgv check below until their key is added to keys/zstd-release.gpg.
+COPY keys/zstd-release.gpg /tmp/zstd-release.gpg
+WORKDIR /src
+RUN set -eu; \
+    gpgv --keyring /tmp/zstd-release.gpg "zstd-${VERSION}.tar.gz.sig" "zstd-${VERSION}.tar.gz"; \
+    mkdir zstd; \
+    tar -xzf "zstd-${VERSION}.tar.gz" -C zstd --strip-components=1
+
+FROM ${BASE_IMAGE} AS build
+ARG DEBIAN_FRONTEND=noninteractive
+SHELL ["/bin/bash", "-eo", "pipefail", "-c"]
+# The base image's packages are recorded before anything is installed, so that
+# runtime-deps can leave them out. Every image that installs runtime-deps is
+# built on the same base.
+RUN dpkg-query -W -f '${Package}\n' | sort -u > /tmp/base-packages \
+ && apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential \
+      liblz4-dev \
+      liblzma-dev \
+      zlib1g-dev \
+ && rm -rf /var/lib/apt/lists/*
+COPY --link --from=source /src/zstd /src/zstd
+WORKDIR /src/zstd
+ARG JOBS
+ARG VERSION
+# The library sources are compiled into the zstd binary, so the image has no
+# libzstd. gzip, xz/lzma and lz4 support link the distro's zlib, liblzma and
+# liblz4. The Makefile leaves a format out silently when it cannot find the
+# library, so the build asks for each one and checks the list zstd prints.
+# Decoding of legacy zstd v0.x frames stays off, as upstream builds it since
+# 1.6.0. zstdgrep and zstdless are not installed.
+RUN set -eu; \
+    set -- HAVE_ZLIB=1 HAVE_LZMA=1 HAVE_LZ4=1; \
+    make -C programs -j"${JOBS:-$(nproc)}" zstd-release "$@"; \
+    make -C programs install "$@" PREFIX=/usr/local DESTDIR=/out; \
+    echo "make: $*" > /tmp/make-options; \
+    rm /out/usr/local/bin/zstdgrep /out/usr/local/bin/zstdless; \
+    rm -rf /out/usr/local/share/man; \
+    strip /out/usr/local/bin/zstd; \
+    ls /out/usr/local/bin > /tmp/programs; \
+    printf '%s\n' unzstd zstd zstdcat zstdmt | cmp - /tmp/programs; \
+    test "$(/out/usr/local/bin/zstd -qV)" = "${VERSION}"; \
+    /out/usr/local/bin/zstd -vvV | sed 's/ *$//' > /tmp/zstd-version; \
+    grep -Fqx '*** supports: zstd, gzip, lz4, lzma, xz' /tmp/zstd-version; \
+    grep -Fqx 'supports Multithreading' /tmp/zstd-version; \
+    if readelf -d /out/usr/local/bin/zstd | grep -F libzstd; then exit 1; fi
+
+ARG BASE_IMAGE
+# runtime-deps lists the packages that own the libraries zstd loads, minus the
+# base image's packages, plus the packages in runtime-deps.ubuntu.
+# zstd's sources are dual-licensed BSD or GPLv2, except libdivsufsort-lite in
+# the dictionary builder, which is MIT; its notice is the first comment of
+# divsufsort.c. The build stops when another compiled file lacks the dual
+# license header, so that the license label is checked again.
+RUN --mount=type=bind,source=runtime-deps.ubuntu,target=/tmp/runtime-deps.extra \
+    set -eu; \
+    grep -L 'licensed under both the BSD-style license' \
+      lib/common/*.[chS] lib/compress/*.[ch] lib/decompress/*.[chS] lib/dictBuilder/*.[ch] lib/*.h programs/*.[ch] \
+      > /tmp/other-licenses || true; \
+    printf '%s\n' lib/dictBuilder/divsufsort.c lib/dictBuilder/divsufsort.h | cmp - /tmp/other-licenses; \
+    meta=/out/usr/local/share/randomcontainers/zstd; \
+    mkdir -p "$meta/licenses"; \
+    cp LICENSE COPYING "$meta/licenses/"; \
+    awk '/\/\*/ { c = 1 } c { print } c && /\*\// { exit }' lib/dictBuilder/divsufsort.c > "$meta/licenses/COPYING.divsufsort"; \
+    grep -q 'Yuta Mori' "$meta/licenses/COPYING.divsufsort"; \
+    grep -q 'Permission is hereby granted, free of charge' "$meta/licenses/COPYING.divsufsort"; \
+    echo "${VERSION}" > "$meta/version"; \
+    printf '%s\n' \
+      "https://github.com/meta/zstd/releases/download/v${VERSION}/zstd-${VERSION}.tar.gz" \
+      "https://github.com/meta/zstd/releases/download/v${VERSION}/zstd-${VERSION}.tar.gz.sig" \
+      "https://github.com/randomcontainers/zstd/releases/tag/v${VERSION}" \
+      > "$meta/source"; \
+    { \
+      echo "base: ${BASE_IMAGE}"; \
+      echo "compiler: $(cc --version | head -n 1)"; \
+      cat /tmp/make-options; \
+      cat /tmp/zstd-version; \
+    } > "$meta/buildinfo"; \
+    find /out/usr/local -type f -perm -u+x -print0 | xargs -0 ldd > /tmp/ldd 2>&1 || true; \
+    if grep 'not found' /tmp/ldd; then exit 1; fi; \
+    awk '$2 == "=>" && $3 ~ /^\// && $3 !~ /^\/out\// { print $3 }' /tmp/ldd | sort -u > /tmp/libs; \
+    test -s /tmp/libs; \
+    while read -r lib; do \
+      real="$(readlink -f "$lib")"; \
+      dpkg-query --search "*${real#/usr}"; \
+    done < /tmp/libs | cut -d: -f1 | sort -u | comm -23 - /tmp/base-packages > /tmp/elf-deps; \
+    sort -u /tmp/elf-deps /tmp/runtime-deps.extra > "$meta/runtime-deps"
+
+FROM ${BASE_IMAGE} AS slim
+ARG DEBIAN_FRONTEND=noninteractive
+COPY --link --from=build /out/usr/local/ /usr/local/
+RUN set -eu; \
+    apt-get update; \
+    xargs apt-get install -y --no-install-recommends ca-certificates tini tzdata < /usr/local/share/randomcontainers/zstd/runtime-deps; \
+    rm -rf /var/lib/apt/lists/*; \
+    install -d -m 1777 /work /cache
+ENV LANG=C.UTF-8 XDG_CACHE_HOME=/cache
+WORKDIR /work
+USER 1000:1000
+ENTRYPOINT ["tini", "--", "zstd"]
+CMD ["--help"]
