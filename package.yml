@@ -1,0 +1,145 @@
+name: zstd
+title: Zstandard
+summary: Compresses and decompresses .zst files and streams, trains dictionaries, makes binary patches, and handles gzip, xz and lz4. Built from the signed release.
+homepage: https://meta.github.io/zstd/
+# zstd is dual-licensed BSD-3-Clause or GPLv2 at the user's choice. The
+# dictionary builder compiles in libdivsufsort-lite, which is MIT. zstdgrep
+# (BSD-2-Clause) and zstdless are not installed.
+license: (BSD-3-Clause OR GPL-2.0-only) AND MIT
+source-release: true
+upstream:
+  source: github-release
+  repository: meta/zstd
+  # Release tags look like v1.6.0; the zstd-0.x tags of early versions do not match.
+  tag-pattern: '^v(\d+\.\d+\.\d+)$'
+  version-template: '{1}'
+  versioning: semver
+  version: 1.6.0
+  artifact:
+    url: https://github.com/meta/zstd/releases/download/v{version}/zstd-{version}.tar.gz
+    checksums:
+      url: https://github.com/meta/zstd/releases/download/v{version}/zstd-{version}.tar.gz.sha256
+      algorithm: sha256
+    signature: https://github.com/meta/zstd/releases/download/v{version}/zstd-{version}.tar.gz.sig
+    sha256: 2ba599ae2a257976278e7e71e998433a387bfd18aa7b78678229fd5d84f5e9b8
+image:
+  entrypoint: [zstd]
+  cmd: [--help]
+test:
+  - |
+    zstd --version > version.txt
+    expected="*** Zstandard CLI (64-bit) v$VERSION, by Yann Collet ***"
+    test "$(cat version.txt)" = "$expected" || { echo "expected: $expected" >&2; cat version.txt >&2; exit 1; }
+    test "$(zstd -qV)" = "$VERSION"
+    # gzip, xz/lzma and lz4 support and multithreading are compiled in. Legacy
+    # zstd v0.x decoding is not, as in upstream builds since 1.6.0.
+    zstd -vvV | sed 's/ *$//' > features.txt
+    for line in '*** supports: zstd, gzip, lz4, lzma, xz' 'supports Multithreading'; do
+      grep -Fqx "$line" features.txt || { echo "missing: $line" >&2; cat features.txt >&2; exit 1; }
+    done
+  - |
+    i=0
+    while [ "$i" -lt 3000 ]; do
+      printf 'row %d, status ok, value %d\n' "$i" "$((i * 7 % 1000))"
+      i=$((i + 1))
+    done > plain.txt
+    zstd -q -19 plain.txt -o plain.txt.zst
+    magic=$(head -c 4 plain.txt.zst | od -An -tx1 | tr -d ' \n')
+    test "$magic" = 28b52ffd || { echo "zstd magic: $magic" >&2; exit 1; }
+    zstd -q -t plain.txt.zst
+    zstd -q -d plain.txt.zst -o roundtrip.txt
+    cmp plain.txt roundtrip.txt
+    zstdcat plain.txt.zst | cmp - plain.txt
+    unzstd -q -c plain.txt.zst | cmp - plain.txt
+    zstdmt -q -c plain.txt | zstd -q -d -c | cmp - plain.txt
+    # Like zcat -f, zstdcat passes data through that is not compressed.
+    zstdcat plain.txt | cmp - plain.txt
+    zstd -q -T2 --long=24 -c plain.txt > long.zst
+    zstd -q -d --long=24 -c long.zst | cmp - plain.txt
+    zstd -q < plain.txt > stdin.zst
+    zstd -q -d < stdin.zst > stdout.txt
+    cmp plain.txt stdout.txt
+    zstd -lv plain.txt.zst > list.txt
+    size=$(wc -c < plain.txt)
+    listed=$(sed -n 's/^Decompressed Size: .* (\([0-9]*\) B)$/\1/p' list.txt)
+    test "$listed" = "$((size))" || { echo "listed size '$listed', file has $size bytes" >&2; cat list.txt >&2; exit 1; }
+    grep -Eqx 'Check: XXH64 [0-9a-f]{8}' list.txt || { cat list.txt >&2; exit 1; }
+    head -c 50 plain.txt.zst > truncated.zst
+    if zstd -q -t truncated.zst 2> truncated.err; then echo 'a truncated frame passed -t' >&2; exit 1; fi
+  - |
+    i=0
+    while [ "$i" -lt 200 ]; do
+      printf 'line %d: gzip, xz, lzma and lz4 through zstd\n' "$i"
+      i=$((i + 1))
+    done > formats.txt
+    check() {
+      zstd -q --format="$1" -c formats.txt > "formats.$1"
+      magic=$(head -c "$2" "formats.$1" | od -An -tx1 | tr -d ' \n')
+      test "$magic" = "$3" || { echo "$1: magic $magic, expected $3" >&2; exit 1; }
+      zstd -q -d -c "formats.$1" | cmp - formats.txt
+    }
+    check gzip 3 1f8b08
+    check xz 6 fd377a585a00
+    check lzma 3 5d0000
+    check lz4 4 04224d18
+    gzip -d -c < formats.gzip | cmp - formats.txt
+    gzip -c formats.txt > from-gzip.gz
+    zstd -q -d -c from-gzip.gz | cmp - formats.txt
+  - |
+    # A dictionary trained on small JSON records, and a frame that needs it.
+    mkdir samples
+    i=0
+    while [ "$i" -lt 400 ]; do
+      printf '{"id": %d, "kind": "event", "source": "sensor-%d", "status": "ok", "tags": ["alpha", "beta", "gamma"], "value": %d}\n' \
+        "$i" "$((i % 17))" "$((i * 31 % 997))" > "samples/$i.json"
+      i=$((i + 1))
+    done
+    zstd -q --train samples/*.json --maxdict=4096 --dictID=4242 -o events.dict
+    magic=$(head -c 4 events.dict | od -An -tx1 | tr -d ' \n')
+    test "$magic" = 37a430ec || { echo "dictionary magic: $magic" >&2; exit 1; }
+    zstd -q -D events.dict samples/7.json -o with-dict.zst
+    zstd -q samples/7.json -o without-dict.zst
+    with=$(wc -c < with-dict.zst)
+    without=$(wc -c < without-dict.zst)
+    test "$with" -lt "$without" || { echo "with dictionary $with bytes, without $without" >&2; exit 1; }
+    zstd -q -d -D events.dict -c with-dict.zst | cmp - samples/7.json
+    zstd -lv with-dict.zst > dict-list.txt
+    grep -Fqx 'DictID: 4242' dict-list.txt || { cat dict-list.txt >&2; exit 1; }
+    if zstd -q -d -c with-dict.zst > /dev/null 2> no-dict.err; then echo 'decompressed without the dictionary' >&2; exit 1; fi
+  - |
+    # A patch from one version of a file to the next.
+    head -c 300000 /dev/urandom > old.bin
+    { head -c 150000 old.bin; printf 'a small change in the middle'; tail -c +150001 old.bin; } > new.bin
+    zstd -q --patch-from=old.bin new.bin -o new.patch.zst
+    size=$(wc -c < new.patch.zst)
+    test "$size" -lt 4096 || { echo "patch is $size bytes" >&2; exit 1; }
+    zstd -q --patch-apply=old.bin new.patch.zst -o rebuilt.bin
+    cmp new.bin rebuilt.bin
+    zstd -q -d --patch-from=old.bin -c new.patch.zst | cmp - new.bin
+  - |
+    # GNU tar calls zstd from PATH.
+    tar --version > tar-version.txt
+    grep -q '^tar (GNU tar) ' tar-version.txt || { echo 'tar is not GNU tar:' >&2; cat tar-version.txt >&2; exit 1; }
+    mkdir -p tree/sub
+    printf 'first file\n' > tree/a.txt
+    printf 'second file\n' > tree/sub/b.txt
+    tar --zstd -cf tree.tar.zst tree
+    magic=$(head -c 4 tree.tar.zst | od -An -tx1 | tr -d ' \n')
+    test "$magic" = 28b52ffd || { echo "tar.zst magic: $magic" >&2; exit 1; }
+    tar --zstd -tf tree.tar.zst | LC_ALL=C sort > listing.txt
+    printf '%s\n' tree/ tree/a.txt tree/sub/ tree/sub/b.txt > expected-listing.txt
+    cmp expected-listing.txt listing.txt
+    tar -I 'zstd -19 -T0' -cf tree-19.tar.zst tree
+    mkdir extracted
+    tar -xf tree-19.tar.zst -C extracted
+    cmp tree/a.txt extracted/tree/a.txt
+    cmp tree/sub/b.txt extracted/tree/sub/b.txt
+examples:
+  - title: Compress a file at level 19 with all CPU cores
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/zstd -19 -T0 data.csv
+  - title: Decompress a file
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" ghcr.io/randomcontainers/zstd -d data.csv.zst
+  - title: Compress a stream from stdin to stdout
+    command: pg_dump mydb | docker run --rm -i ghcr.io/randomcontainers/zstd -T0 > mydb.sql.zst
+  - title: Pack a directory into a .tar.zst archive
+    command: docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/work" --entrypoint tar ghcr.io/randomcontainers/zstd -I 'zstd -19 -T0' -cf project.tar.zst project
